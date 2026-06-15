@@ -1,0 +1,175 @@
+# Source: istio-cni/templates/daemonset-windows.yaml
+# Windows HostProcess DaemonSet for Istio CNI node agent (ambient mode).
+# Modeled on daemonset.yaml with Windows-specific adaptations:
+#   - HostProcess container running as NT AUTHORITY\SYSTEM
+#   - hostNetwork: true (required for HostProcess)
+#   - Named pipe for ztunnel UDS: \\.\pipe\istio-zds
+#   - Windows CNI paths: C:\k for bin, C:\k\cni\config for net.d
+#   - No Linux capabilities (not applicable on Windows)
+#   - No appArmorProfile / seccompProfile (not applicable on Windows)
+#   - No procfs mount (not applicable on Windows)
+#   - No netns mount (Windows uses HNS, not Linux netns)
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: istio-cni-node-windows
+  namespace: istio-system
+  labels:
+    k8s-app: istio-cni-node-windows
+    app.kubernetes.io/name: istio-cni-windows
+    app.kubernetes.io/managed-by: "Helm"
+    app.kubernetes.io/instance: "istio-cni"
+    app.kubernetes.io/part-of: "istio"
+    app.kubernetes.io/version: "1.0.0"
+    helm.sh/chart: istio-cni-windows-1.0.0
+spec:
+  selector:
+    matchLabels:
+      k8s-app: istio-cni-node-windows
+  updateStrategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        k8s-app: istio-cni-node-windows
+        sidecar.istio.io/inject: "false"
+        istio.io/dataplane-mode: none
+        app.kubernetes.io/name: istio-cni-windows
+        app.kubernetes.io/managed-by: "Helm"
+        app.kubernetes.io/instance: "istio-cni-windows"
+        app.kubernetes.io/part-of: "istio"
+        app.kubernetes.io/version: "1.0.0"
+        helm.sh/chart: istio-cni-windows-1.0.0
+      annotations:
+        sidecar.istio.io/inject: "false"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "15014"
+        prometheus.io/path: "/metrics"
+    spec:
+      nodeSelector:
+        kubernetes.io/os: windows
+      # HostProcess containers require hostNetwork
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      serviceAccountName: istio-cni
+      priorityClassName: system-node-critical
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - effect: NoSchedule
+          operator: Exists
+        - key: CriticalAddonsOnly
+          operator: Exists
+        - effect: NoExecute
+          operator: Exists
+      containers:
+        - name: install-cni
+          image: "acndev.azurecr.io/agentfabric/istio-cni-windows"
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 15014
+              name: metrics
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+          securityContext:
+            windowsOptions:
+              hostProcess: true
+              runAsUserName: "NT AUTHORITY\\SYSTEM"
+          command: ["install-cni"]
+          # env is listed before envFrom so these Windows-specific values take
+          # precedence over any Linux defaults in the istio-cni-config ConfigMap.
+          env:
+            # Override Linux default (/var/run/ztunnel/ztunnel.sock) with
+            # the Windows named pipe. This is what the CNI agent uses to
+            # connect to ztunnel (ZtunnelUDSAddress in CNI agent config).
+            - name: ZTUNNEL_UDS_ADDRESS
+              value: \\.\pipe\istio-zds
+            # Also override INPOD_UDS for any ztunnel-side usage
+            - name: INPOD_UDS
+              value: \\.\pipe\istio-zds
+            - name: INPOD_PORT_REUSE
+              value: "false"
+            - name: TERMINATION_GRACE_PERIOD_SECONDS
+              value: "30"
+            - name: REPAIR_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: REPAIR_RUN_AS_DAEMON
+              value: "true"
+            - name: REPAIR_SIDECAR_ANNOTATION
+              value: "sidecar.istio.io/status"
+            # Windows ambient does not support switching to host netns the same
+            # way Linux does; omit ALLOW_SWITCH_TO_HOST_NS
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ISTIO_META_CLUSTER_ID
+              value: Kubernetes
+            - name: IPV6_ENABLED
+              value: "false"
+            - name: RUST_LOG
+              value: "trace"
+            - name: RUST_BACKTRACE
+              value: "1"
+          envFrom:
+            - configMapRef:
+                name: istio-cni-config
+          volumeMounts:
+            # CNI binary directory - Windows default is C:\k
+            - mountPath: /host/opt/cni/bin
+              name: cni-bin-dir
+            # CNI net config directory - Azure CNI: c:/k/azurecni/netconf
+            - mountPath: /host/etc/cni/net.d
+              name: cni-net-dir
+            # Socket dir for CNI agent logging and ambient eventing
+            - mountPath: /var/run/istio-cni
+              name: cni-socket-dir
+            - mountPath: /var/run/secrets/istio
+              name: istiod-ca-cert
+            - mountPath: /var/run/secrets/tokens
+              name: istio-token
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+      volumes:
+        # Azure CNI binary path
+        - name: cni-bin-dir
+          hostPath:
+            path: 'c:/k/azurecni/bin'
+        # Azure CNI conf path
+        
+        - name: cni-net-dir
+          hostPath:
+            path: 'c:/k/azurecni/netconf'
+            type: DirectoryOrCreate
+        # Socket dir for CNI agent
+        - name: cni-socket-dir
+          hostPath:
+            path: /var/run/istio-cni
+            type: DirectoryOrCreate
+        - name: istiod-ca-cert
+          configMap:
+            name: istio-ca-root-cert
+        - name: istio-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: istio-token
+                  expirationSeconds: 43200
+                  audience: istio-ca
